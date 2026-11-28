@@ -1,0 +1,107 @@
+name: Dump game
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download game from release "input"
+        run: |
+          mkdir -p in work
+          gh release download input --repo "$GITHUB_REPOSITORY" -D in
+          ls -la in
+
+      - name: Unpack (apk / xapk / apkm / apks, nested)
+        run: |
+          cd work
+          for f in ../in/*; do unzip -o -q "$f" -d "pkg_$(basename "$f")" || true; done
+          find . -name '*.apk' | while read a; do unzip -o -q "$a" -d "${a%.apk}_x" || true; done
+          LIB=$(find . -path '*arm64-v8a*' -name libil2cpp.so | head -1)
+          [ -z "$LIB" ] && LIB=$(find . -name libil2cpp.so | head -1)
+          META=$(find . -name global-metadata.dat | head -1)
+          echo "lib:  $LIB"; echo "meta: $META"
+          if [ -z "$LIB" ] || [ -z "$META" ]; then
+            echo "::error::libil2cpp.so or global-metadata.dat not found. Upload the full XAPK/APKM (all splits), not just base.apk."
+            find . -name '*.so' | head -50
+            exit 1
+          fi
+          mkdir -p ../out
+          cp "$LIB" ../out/libil2cpp.so
+          cp "$META" ../out/global-metadata.dat
+          strings -n 8 "$LIB" | grep -m3 -E '^20[0-9]{2}\.[0-9]+\.[0-9]+[a-z][0-9]+' > ../out/unity_version.txt || true
+          echo "ABI: $(echo "$LIB" | grep -o 'arm64-v8a\|armeabi-v7a\|x86_64\|x86' | head -1)" >> ../out/unity_version.txt
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Get Il2CppDumper
+        run: |
+          ASSET=$(gh release view --repo Perfare/Il2CppDumper --json assets \
+                    --jq '.assets[].name' | grep -E '^Il2CppDumper-net[0-9]+-v.*\.zip$' | head -1)
+          [ -z "$ASSET" ] && ASSET=$(gh release view --repo Perfare/Il2CppDumper --json assets \
+                    --jq '.assets[].name' | grep -i net | grep -vi win | head -1)
+          echo "using $ASSET"
+          gh release download --repo Perfare/Il2CppDumper -p "$ASSET" -D dumper
+          cd dumper && unzip -q "$ASSET"
+          CFG=$(find . -name config.json | head -1)
+          jq '.RequireAnyKey=false | .GenerateStruct=true' "$CFG" > c.tmp && mv c.tmp "$CFG"
+
+      - name: Run Il2CppDumper
+        run: |
+          DLL=$(find dumper -name Il2CppDumper.dll | head -1)
+          mkdir -p out/dump
+          dotnet "$DLL" out/libil2cpp.so out/global-metadata.dat out/dump | tee out/dumper_log.txt
+          test -f out/dump/dump.cs || { echo "::error::dump failed - metadata may be encrypted. Send me dumper_log.txt"; exit 1; }
+
+      - name: Pull out the useful bits (mod_candidates.txt)
+        run: |
+          python3 - <<'PY'
+          import re
+          KEY = re.compile(r'(money|coin|gold|gem|crystal|ruby|orb|currency|cash|price|cost|balance|'
+                           r'damage|dmg|health|hp\b|life|hitpoint|energy|stamina|armou?r|defen[cs]e|'
+                           r'level|exp\b|experience|upgrade|unlock|enchant|wallet|purchase|reward|'
+                           r'cooldown|magic|shadow|ammo|invinc|godmode|kill)', re.I)
+          cls, ns, rva = None, '', None
+          out, fields = [], []
+          for line in open('out/dump/dump.cs', encoding='utf-8', errors='replace'):
+              s = line.strip()
+              if s.startswith('// Namespace:'):
+                  ns = s[13:].strip(); continue
+              m = re.match(r'.*\b(class|struct|enum|interface)\s+([^\s:{]+)', s)
+              if m and '// TypeDefIndex' in s:
+                  cls = (ns + '.' if ns else '') + m.group(2); continue
+              if s.startswith('// RVA:'):
+                  rva = s; continue
+              if rva and '(' in s and cls:
+                  name = s.split('(')[0].split()[-1] if s.split('(')[0].split() else ''
+                  if KEY.search(name) or KEY.search(cls):
+                      out.append(f'{cls} :: {s.rstrip("{ }").strip()}\n    {rva}')
+                  rva = None; continue
+              if cls and s.endswith(tuple('0123456789abcdefABCDEF')) and '; // 0x' in s and '(' not in s:
+                  if KEY.search(s.split(';')[0]):
+                      fields.append(f'{cls} :: {s}')
+          with open('out/mod_candidates.txt', 'w') as f:
+              f.write(f'### METHODS ({len(out)})\n' + '\n'.join(out) + f'\n\n### FIELDS ({len(fields)})\n' + '\n'.join(fields) + '\n')
+          print(len(out), 'methods,', len(fields), 'fields')
+          PY
+          ls -la out out/dump
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dump-for-lunyx
+          path: |
+            out/mod_candidates.txt
+            out/unity_version.txt
+            out/dumper_log.txt
+            out/dump/dump.cs
+            out/dump/script.json
