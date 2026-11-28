@@ -1,3 +1,5 @@
+# Step 1 — dump the Unity (il2cpp) game code so we can find money/damage/health functions.
+# Put the game APK / XAPK / APKM in a GitHub Release with the tag "input", then run this workflow.
 name: Dump game
 
 on:
@@ -22,6 +24,7 @@ jobs:
         run: |
           cd work
           for f in ../in/*; do unzip -o -q "$f" -d "pkg_$(basename "$f")" || true; done
+          # split bundles contain more .apk files inside — unpack those too
           find . -name '*.apk' | while read a; do unzip -o -q "$a" -d "${a%.apk}_x" || true; done
           LIB=$(find . -path '*arm64-v8a*' -name libil2cpp.so | head -1)
           [ -z "$LIB" ] && LIB=$(find . -name libil2cpp.so | head -1)
@@ -61,7 +64,7 @@ jobs:
           DLL=$(find dumper -name Il2CppDumper.dll | head -1)
           mkdir -p out/dump
           dotnet "$DLL" out/libil2cpp.so out/global-metadata.dat out/dump | tee out/dumper_log.txt
-          test -f out/dump/dump.cs || { echo "::error::dump failed - metadata may be encrypted. Send me dumper_log.txt"; exit 1; }
+          test -f out/dump/dump.cs || { echo "::error::dump failed — metadata may be encrypted. Send me dumper_log.txt"; exit 1; }
 
       - name: Pull out the useful bits (mod_candidates.txt)
         run: |
@@ -96,12 +99,18 @@ jobs:
           PY
           ls -la out out/dump
 
+      - name: Pack for Lunyx
+        run: |
+          cd out
+          tar -cf - libil2cpp.so dump/dump.cs dump/script.json | xz -9 -T0 > ../for-lunyx.tar.xz
+          ls -la ../for-lunyx.tar.xz
+
       - uses: actions/upload-artifact@v4
         with:
           name: dump-for-lunyx
+          compression-level: 0
           path: |
+            for-lunyx.tar.xz
             out/mod_candidates.txt
             out/unity_version.txt
             out/dumper_log.txt
-            out/dump/dump.cs
-            out/dump/script.json
